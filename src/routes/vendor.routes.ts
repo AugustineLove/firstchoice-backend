@@ -9,9 +9,17 @@ import {
 } from '../controllers/rating.controller';
 import { getVendorReviews } from '../services/vendor-review.service';
 import { h } from '../controllers/pros.controller';
+import * as Insights from '../controllers/vendor.insight.controller';
 
 
 const vendorRouter = Router();
+
+
+vendorRouter.get('/me/analytics',        authenticate, authorize('VENDOR'), Insights.getAnalytics);
+vendorRouter.get('/me/orders/paged',     authenticate, authorize('VENDOR'), Insights.getOrdersPaged);
+vendorRouter.get('/me/reviews',          authenticate, authorize('VENDOR'), Insights.getReviews);
+vendorRouter.get('/me/customers',        authenticate, authorize('VENDOR'), Insights.getCustomers);
+// vendorRouter.patch('/me/accepting-orders', authenticate, authorize('VENDOR'), Insights.setAcceptingOrders);
 
 // Public
 vendorRouter.get('/', VendorController.getAllVendors);
