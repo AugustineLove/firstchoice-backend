@@ -14,6 +14,7 @@ enum Role {
   RIDER
   VENDOR
   ADMIN
+  HOTEL
 }
 
 enum UserStatus {
@@ -140,6 +141,9 @@ model User {
   termsVersion    String?
   termsAcceptedAt DateTime?
   termsAcceptances TermsAcceptance[]
+
+  hotel        Hotel?         @relation("HotelOwner")
+  hotelReviews HotelReview[]
 
   notifications Notification[]
 
@@ -497,6 +501,8 @@ enum AdminActionType {
   USER_PASSWORD_RESET
   RIDE_DRIVER_ASSIGN
   RIDE_STATUS_CHANGE
+  HOTEL_CREATED
+  HOTEL_STATUS_CHANGE
 }
 
 model AdminActionLog {
@@ -612,6 +618,7 @@ enum BookingStatus {
   COMPLETED
   CANCELLED
   REJECTED
+  NO_SHOW
 }
 
 model ProfessionalReview {
@@ -637,74 +644,6 @@ model ProfessionalCall {
   createdAt      DateTime     @default(now())
 
   @@index([professionalId, customerId])
-}
-
-model Hotel {
-  id          String        @id @default(cuid())
-  name        String
-  description String?
-  address     String
-  area        String?
-  latitude    Float?
-  longitude   Float?
-  phone       String
-  images      String[]      @default([])
-  amenities   String[]      @default([])
-  rating      Float         @default(0)
-  status      ListingStatus @default(DRAFT)
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
-
-  roomTypes RoomType[]
-  bookings  HotelBooking[]
-
-  @@index([status])
-}
-
-model RoomType {
-  id            String   @id @default(cuid())
-  hotelId       String
-  hotel         Hotel    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
-  name          String // "Standard", "Executive", "Self-contained"
-  description   String?
-  pricePerNight Float
-  capacity      Int      @default(2)
-  totalRooms    Int      @default(1) // how many of this type exist
-  images        String[] @default([])
-  amenities     String[] @default([])
-  available     Boolean  @default(true)
-
-  bookings HotelBooking[]
-}
-
-model HotelBooking {
-  id         String   @id @default(cuid())
-  customerId String
-  customer   User     @relation(fields: [customerId], references: [id])
-  hotelId    String
-  hotel      Hotel    @relation(fields: [hotelId], references: [id])
-  roomTypeId String
-  roomType   RoomType @relation(fields: [roomTypeId], references: [id])
-
-  checkIn     DateTime
-  checkOut    DateTime
-  guests      Int      @default(1)
-  rooms       Int      @default(1)
-  nights      Int
-  totalAmount Float // pricePerNight * nights * rooms, frozen at booking time
-
-  guestName  String
-  guestPhone String
-  notes      String?
-
-  paymentMethod PaymentMethod @default(CASH)
-  paymentStatus PaymentStatus @default(PENDING)
-  status        BookingStatus @default(PENDING)
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
-
-  @@index([hotelId, checkIn, checkOut])
-  @@index([customerId])
 }
 
 model Trade {
@@ -981,4 +920,202 @@ model DeliveryPromotion {
   active        Boolean   @default(true)
 
   appliesTo String[] @default(["MARKETPLACE", "PICKUP", "ERRAND"])
+}
+
+enum RoomStatus {
+  CLEAN
+  DIRTY
+  OCCUPIED
+  MAINTENANCE
+}
+
+enum BookingSource {
+  APP
+  WALK_IN
+  PHONE
+}
+
+model Hotel {
+  id      String @id @default(cuid())
+  ownerId String @unique
+  owner   User   @relation("HotelOwner", fields: [ownerId], references: [id])
+
+  name        String
+  description String?
+  address     String
+  area        String?
+  latitude    Float?
+  longitude   Float?
+  phone       String
+  whatsapp    String?
+  email       String?
+  images      String[] @default([])
+  amenities   String[] @default([])
+
+  // Operations
+  checkInTime           String  @default("14:00")
+  checkOutTime          String  @default("12:00")
+  freeCancellationHours Int     @default(24)
+  instantBooking        Boolean @default(false) // true = app bookings are auto-CONFIRMED
+  policies              String?
+
+  // Charges (percent, applied on top of room total)
+  serviceChargePercent Float @default(0)
+  taxPercent           Float @default(0)
+
+  rating      Float         @default(0)
+  reviewCount Int           @default(0)
+  isFeatured  Boolean       @default(false)
+  status      ListingStatus @default(DRAFT)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  roomTypes RoomType[]
+  rooms     Room[]
+  bookings  HotelBooking[]
+  reviews   HotelReview[]
+
+  @@index([status])
+}
+
+model RoomType {
+  id          String  @id @default(cuid())
+  hotelId     String
+  hotel       Hotel   @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+
+  pricePerNight     Float
+  capacity          Int      @default(2) // guests per room
+  totalRooms        Int      @default(1) // sellable inventory
+  bedType           String? // "1 King", "2 Single"
+  sizeSqm           Int?
+  breakfastIncluded Boolean  @default(false)
+  images            String[] @default([])
+  amenities         String[] @default([])
+  available         Boolean  @default(true)
+  sortOrder         Int      @default(0)
+
+  rooms    Room[]
+  rates    RoomRate[]
+  blocks   RoomBlock[]
+  bookings HotelBooking[]
+}
+
+// Physical rooms — used for room assignment at check-in and housekeeping.
+model Room {
+  id         String     @id @default(cuid())
+  hotelId    String
+  hotel      Hotel      @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  roomTypeId String
+  roomType   RoomType   @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+  number     String
+  floor      String?
+  status     RoomStatus @default(CLEAN)
+  notes      String?
+
+  @@unique([hotelId, number])
+  @@index([roomTypeId])
+}
+
+// Seasonal / event price override. startDate..endDate are INCLUSIVE nights.
+// If several overlap, the most recently created wins.
+model RoomRate {
+  id         String   @id @default(cuid())
+  roomTypeId String
+  roomType   RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+  label      String? // "Christmas", "Weekend"
+  startDate  DateTime
+  endDate    DateTime
+  price      Float
+  createdAt  DateTime @default(now())
+
+  @@index([roomTypeId, startDate, endDate])
+}
+
+// Take inventory off sale (renovation, group hold, offline booking). Inclusive nights.
+model RoomBlock {
+  id         String   @id @default(cuid())
+  roomTypeId String
+  roomType   RoomType @relation(fields: [roomTypeId], references: [id], onDelete: Cascade)
+  startDate  DateTime
+  endDate    DateTime
+  quantity   Int      @default(1)
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  @@index([roomTypeId, startDate, endDate])
+}
+
+model HotelBooking {
+  id         String        @id @default(cuid())
+  code       String        @unique // FC-H-7K3Q9X, what guests quote at the desk
+  source     BookingSource @default(APP)
+
+  customerId String? // null for walk-in / phone guests with no account
+  customer   User?   @relation(fields: [customerId], references: [id])
+  hotelId    String
+  hotel      Hotel   @relation(fields: [hotelId], references: [id])
+  roomTypeId String
+  roomType   RoomType @relation(fields: [roomTypeId], references: [id])
+
+  checkIn  DateTime // UTC midnight of the arrival date
+  checkOut DateTime // UTC midnight of the departure date
+  nights   Int
+  guests   Int      @default(1)
+  rooms    Int      @default(1)
+
+  guestName       String
+  guestPhone      String
+  guestEmail      String?
+  specialRequests String?
+  notes           String? // internal, hotel-only
+
+  // Money — frozen at booking time
+  priceBreakdown Json // [{ date, price, label }]
+  subtotal       Float
+  serviceCharge  Float @default(0)
+  taxAmount      Float @default(0)
+  totalAmount    Float
+  amountPaid     Float @default(0)
+
+  paymentMethod PaymentMethod @default(CASH)
+  paymentStatus PaymentStatus @default(PENDING)
+  status        BookingStatus @default(PENDING)
+
+  assignedRoomIds String[] @default([])
+  checkedInAt     DateTime?
+  checkedOutAt    DateTime?
+  cancelledAt     DateTime?
+  cancelledBy     String? // CUSTOMER | HOTEL | SYSTEM
+  cancelReason    String?
+  lateCancellation Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  review HotelReview?
+
+  @@index([hotelId, checkIn, checkOut])
+  @@index([roomTypeId, status])
+  @@index([customerId])
+  @@index([status, createdAt])
+}
+
+model HotelReview {
+  id         String       @id @default(cuid())
+  hotelId    String
+  hotel      Hotel        @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  customerId String
+  customer   User         @relation(fields: [customerId], references: [id])
+  bookingId  String       @unique // one review per stay, only after COMPLETED
+  booking    HotelBooking @relation(fields: [bookingId], references: [id])
+  rating     Int // 1–5, enforced in service
+  comment    String?
+  reply      String? // hotel's public reply
+  repliedAt  DateTime?
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  @@index([hotelId, createdAt])
 }

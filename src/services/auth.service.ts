@@ -149,6 +149,31 @@ export async function refreshAccessToken(token: string) {
   }
 }
 
+export async function loginHotel(data: { email: string; password: string }) {
+  const email = String(data.email || '').trim();
+  const rawUser = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: 'insensitive' }, role: 'HOTEL' },
+  });
+
+  // One generic message for every failure so the endpoint can't be used to probe accounts.
+  const fail = () => new Error('Invalid email or password');
+  if (!rawUser) throw fail();
+  if (rawUser.status === 'SUSPENDED') throw new Error('Your account has been suspended. Contact FirstChoice support');
+  if (rawUser.status === 'DELETED') throw fail();
+  if (!(await bcrypt.compare(data.password || '', rawUser.passwordHash))) throw fail();
+
+  const hotel = await prisma.hotel.findUnique({
+    where: { ownerId: rawUser.id },
+    select: { id: true, name: true, status: true },
+  });
+  if (!hotel) throw new Error('No hotel is linked to this account. Contact FirstChoice support');
+
+  const tokens = generateTokens(rawUser.id, rawUser.role);
+  const user = await buildUserResponse(rawUser);
+  return { user, hotel, ...tokens };
+}
+
+
 function maskEmail(email: string) {
   const [namePart, domain] = email.split('@');
   const visible = namePart.slice(0, 2);

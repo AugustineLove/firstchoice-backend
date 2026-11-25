@@ -10,6 +10,7 @@ import { registerProsAdminRoutes } from '../services/pros.service';
 import { registerRidesAdminRoutes } from '../services/rides.service';
 import { registerLegalAdminRoutes } from '../services/legal.admin.service';
 import { registerDeliveryPricingAdminRoutes } from '../services/pricing.admin.service';
+import { registerHotelAdminRoutes } from './hotel.routes';
 
 const adminRouter = Router();
 
@@ -19,6 +20,7 @@ registerProsAdminRoutes(adminRouter);
 registerRidesAdminRoutes(adminRouter); 
 registerDeliveryPricingAdminRoutes(adminRouter);
 registerLegalAdminRoutes(adminRouter); 
+registerHotelAdminRoutes(adminRouter);
 // Overview
 adminRouter.get('/stats', AdminController.getOverviewStats);
 adminRouter.get('/overview', AdminController.overview);
