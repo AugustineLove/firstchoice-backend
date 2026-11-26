@@ -6,6 +6,7 @@ import { prisma } from '../config/prisma';
 import { notifyAdmins, notifyUser } from '../socket/socket.manager';
 import { sendCustomerMessage } from './message.service';
 import { LOGISTICS_MANAGER_NUMBERS } from '../utils/constants';
+import * as NotificationService from './notification.service';
 
 /* ═══════════════════════ HELPERS ═══════════════════════ */
 
@@ -387,7 +388,11 @@ export async function createBooking(
     const sms = `New hotel booking ${booking.code}: ${booking.guestName}, ${booking.roomType.name} x${booking.rooms}, ${iso(booking.checkIn)} to ${iso(booking.checkOut)}. Total GHS ${booking.totalAmount.toFixed(2)}. Open your FirstChoice Hotel dashboard to respond.`;
     // The hotel phone isn't a logistics manager — adjust `messageTo` to match your sendCustomerMessage signature.
     safe(() => sendCustomerMessage({ messageTo: owner.phone as any, messageFrom: 'FirstChoice', message: sms }));
-    safe(() => sendCustomerMessage({ messageTo: LOGISTICS_MANAGER_NUMBERS, messageFrom: 'FirstChoice', message: `[Hotel] ${sms}` }));
+    // safe(() => sendCustomerMessage({ messageTo: owner.phone, messageFrom: 'FirstChoice', message: `[Hotel] ${sms}` }));
+    safe(() => NotificationService.notifyHotelNewBooking(booking.id));
+    if (booking.status === 'CONFIRMED') {
+      safe(() => NotificationService.notifyHotelBookingStatusChange(booking.id, 'CONFIRMED'));
+    }
   }
   return booking;
 }
@@ -423,6 +428,7 @@ export async function cancelMyBooking(id: string, customerId: string, reason?: s
     include: bookingInclude,
   });
   notifyUser(b.hotel.ownerId, 'hotel:booking_cancelled', { bookingId: id, code: b.code, late, timestamp: new Date() });
+    safe(() => NotificationService.notifyHotelGuestCancelled(id, late));
   return { ...updated, lateCancellationNotice: late ? `Cancelled inside the ${b.hotel.freeCancellationHours}h free-cancellation window. The hotel may apply its policy.` : null };
 }
 
@@ -460,7 +466,12 @@ export async function expireStaleBookings(hours = 6) {
     where: { id: { in: stale.map((s) => s.id) } },
     data: { status: 'CANCELLED', cancelledBy: 'SYSTEM', cancelledAt: new Date(), cancelReason: 'Hotel did not respond in time' },
   });
-  for (const s of stale) if (s.customerId) notifyUser(s.customerId, 'hotel:booking_update', { bookingId: s.id, code: s.code, status: 'CANCELLED', timestamp: new Date() });
+    for (const s of stale) {
+    if (s.customerId) {
+      notifyUser(s.customerId, 'hotel:booking_update', { bookingId: s.id, code: s.code, status: 'CANCELLED', timestamp: new Date() });
+      safe(() => NotificationService.notifyHotelBookingExpired(s.id));
+    }
+  }
   return stale.length;
 }
 
@@ -664,6 +675,7 @@ export async function updateBookingStatus(
       bookingId: id, code: b.code, status, reason: opts.reason ?? null, timestamp: new Date(),
     });
   }
+    safe(() => NotificationService.notifyHotelBookingStatusChange(id, status, opts.reason));
   return updated;
 }
 

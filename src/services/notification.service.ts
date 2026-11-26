@@ -105,6 +105,93 @@ async function sendToUser(userId: string, payload: PushPayload) {
   return results.some((r) => r.status === 'fulfilled');
 }
 
+const hotelBookingData = (bookingId: string, code: string, status: string) => ({
+  type: 'HOTEL_BOOKING_STATUS',
+  bookingId,
+  code,
+  status,
+  screen: 'hotel_booking_detail',
+});
+
+/** Customer push whenever the hotel changes a booking's status. Walk-ins (no customerId) are skipped. */
+export async function notifyHotelBookingStatusChange(
+  bookingId: string,
+  newStatus: string,
+  reason?: string | null,
+): Promise<void> {
+  const b = await prisma.hotelBooking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true, code: true, customerId: true,
+      hotel: { select: { name: true } },
+    },
+  });
+  if (!b || !b.customerId) return;
+
+  const hotel = b.hotel.name;
+  const why = reason?.trim() ? ` Reason: ${reason.trim()}` : '';
+
+  const MESSAGES: Record<string, { title: string; body: string }> = {
+    CONFIRMED:  { title: '✅ Booking Confirmed', body: `${hotel} confirmed your booking ${b.code}. See you soon!` },
+    REJECTED:   { title: '❌ Booking Declined', body: `${hotel} could not accept booking ${b.code}.${why}` },
+    CANCELLED:  { title: '❌ Booking Cancelled', body: `${hotel} cancelled booking ${b.code}.${why}` },
+    CHECKED_IN: { title: '🏨 Checked In', body: `Welcome to ${hotel}! Enjoy your stay.` },
+    COMPLETED:  { title: '🎉 Stay Completed', body: `Thanks for staying at ${hotel}. Tap to leave a review.` },
+    NO_SHOW:    { title: '⚠️ Marked as No-Show', body: `${hotel} marked booking ${b.code} as a no-show.` },
+  };
+
+  const msg = MESSAGES[newStatus];
+  if (!msg) return;
+
+  await sendToUser(b.customerId, { ...msg, data: hotelBookingData(b.id, b.code, newStatus) });
+}
+
+/** Customer push when the system auto-cancels a booking the hotel never answered. */
+export async function notifyHotelBookingExpired(bookingId: string): Promise<void> {
+  const b = await prisma.hotelBooking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, code: true, customerId: true, hotel: { select: { name: true } } },
+  });
+  if (!b?.customerId) return;
+  await sendToUser(b.customerId, {
+    title: '⏱️ Booking Expired',
+    body: `${b.hotel.name} did not respond to booking ${b.code} in time, so it was cancelled. Try another room or hotel.`,
+    data: hotelBookingData(b.id, b.code, 'CANCELLED'),
+  });
+}
+
+/** Hotel owner push: new app booking. */
+export async function notifyHotelNewBooking(bookingId: string): Promise<void> {
+  const b = await prisma.hotelBooking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true, code: true, guestName: true, rooms: true, status: true,
+      roomType: { select: { name: true } },
+      hotel: { select: { ownerId: true } },
+    },
+  });
+  if (!b) return;
+  await sendToUser(b.hotel.ownerId, {
+    title: b.status === 'PENDING' ? '🏨 New Booking Request' : '🏨 New Booking',
+    body: `${b.guestName} booked ${b.roomType.name} x${b.rooms} (${b.code})`,
+    data: { type: 'HOTEL_NEW_BOOKING', bookingId: b.id, code: b.code, screen: 'hotel_bookings' },
+  });
+}
+
+/** Hotel owner push: guest cancelled. */
+export async function notifyHotelGuestCancelled(bookingId: string, late: boolean): Promise<void> {
+  const b = await prisma.hotelBooking.findUnique({
+    where: { id: bookingId },
+    select: { id: true, code: true, guestName: true, hotel: { select: { ownerId: true } } },
+  });
+  if (!b) return;
+  await sendToUser(b.hotel.ownerId, {
+    title: '❌ Booking Cancelled by Guest',
+    body: `${b.guestName} cancelled ${b.code}${late ? ' (inside the free-cancellation window)' : ''}.`,
+    data: { type: 'HOTEL_BOOKING_CANCELLED', bookingId: b.id, code: b.code, screen: 'hotel_bookings' },
+  });
+}
+
 async function sendToMany(userIds: string[], payload: PushPayload): Promise<void> {
   await Promise.allSettled(userIds.map(id => sendToUser(id, payload)));
 }
