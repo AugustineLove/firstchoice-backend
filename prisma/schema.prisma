@@ -166,6 +166,9 @@ model Rider {
   orders     Order[]
   deliveries DeliveryRequest[]
   manualJobs ManualJob[]
+
+  handoffsSent     JobHandoff[] @relation("HandoffFrom")
+  handoffsReceived JobHandoff[] @relation("HandoffTo")
 }
 
 model Vendor {
@@ -1118,4 +1121,30 @@ model HotelReview {
   updatedAt  DateTime     @updatedAt
 
   @@index([hotelId, createdAt])
+}
+
+enum HandoffStatus {
+  OPEN
+  ACCEPTED
+  CANCELLED
+  EXPIRED
+}
+
+model JobHandoff {
+  id          String        @id @default(cuid())
+  kind        String        // 'ORDER' | 'DELIVERY'
+  jobId       String
+  fromRiderId String
+  toRiderId   String?       // null = open to every online rider
+  reason      String?
+  status      HandoffStatus @default(OPEN)
+  expiresAt   DateTime
+  createdAt   DateTime      @default(now())
+  resolvedAt  DateTime?
+
+  fromRider Rider  @relation("HandoffFrom", fields: [fromRiderId], references: [id])
+  toRider   Rider? @relation("HandoffTo",   fields: [toRiderId],   references: [id])
+
+  @@index([kind, jobId, status])
+  @@index([status, expiresAt])
 }

@@ -21,6 +21,7 @@ import notificationRouter from "./notification.routes";
 import { announcementRouter } from "./announcements.routes";
 import appVersionRouter from "./appversion.routes";
 import { hotelPortalRouter, hotelRouter } from "./hotel.routes";
+import { riderHandoffRouter } from "../services/handoff.service";
 
 const allRoutes = Router();
 
@@ -46,5 +47,6 @@ allRoutes.use('/api/hotels', hotelRouter);
 allRoutes.use('/api/hotel-portal', hotelPortalRouter);
 allRoutes.use('/api/notifications', notificationRouter);
 allRoutes.use('/api/app', appVersionRouter);
+allRoutes.use('/api/riders/me/handoffs', riderHandoffRouter);
 
 export default allRoutes;
