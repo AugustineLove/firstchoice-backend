@@ -33,7 +33,8 @@ deliveryRouter.get('/riders/jobs',             authenticate, DeliveryController.
 
 
 // Admin only
-deliveryRouter.get('/', authorize('ADMIN'), DeliveryController.getAllDeliveries);
+// deliveryRouter.get('/', authorize('ADMIN'), DeliveryController.getAllDeliveries);
+deliveryRouter.get('/', DeliveryController.getAllDeliveries);
 deliveryRouter.patch('/:id/assign', authorize('ADMIN'), DeliveryController.assignRider);
 
 export default deliveryRouter;
