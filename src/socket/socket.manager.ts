@@ -5,6 +5,16 @@ import { prisma } from '../config/prisma';
 import { Role } from '@prisma/client';
 import { logger } from '../middleware/logger.middleware';
 
+
+// top of file
+const offlineTimers = new Map<string, NodeJS.Timeout>();
+const OFFLINE_GRACE_MS = 2 * 60_000; // refreshes, tunnels, brief signal loss are fine
+
+function cancelOfflineTimer(userId: string) {
+  const t = offlineTimers.get(userId);
+  if (t) { clearTimeout(t); offlineTimers.delete(userId); }
+}
+
 interface AuthenticatedSocket extends Socket {
   userId?: string;
   userRole?: Role;
@@ -70,6 +80,7 @@ export function initSocket(httpServer: HttpServer): SocketServer {
     }
 
     if (socket.userRole === 'RIDER') {
+      cancelOfflineTimer(socket.userId!);
       socket.join('room:riders');
       handleRiderEvents(socket);
     }
@@ -83,18 +94,32 @@ export function initSocket(httpServer: HttpServer): SocketServer {
     }
 
     // ─── DISCONNECT ─────────────────────────────────────
-    socket.on('disconnect', async () => {
+    socket.on('disconnect', () => {
       console.log(`🔌 Disconnected: ${socket.userId}`);
+      if (socket.userRole !== 'RIDER' || !socket.userId) return;
 
-      // If rider disconnects, set them offline
-      if (socket.userRole === 'RIDER') {
-        await prisma.rider
-          .update({
-            where: { userId: socket.userId },
+      const userId = socket.userId;
+      cancelOfflineTimer(userId);
+
+      offlineTimers.set(userId, setTimeout(async () => {
+        offlineTimers.delete(userId);
+        try {
+          // another tab/device still connected? then they're not gone
+          const alive = await io.in(`user:${userId}`).fetchSockets();
+          if (alive.length > 0) return;
+
+          // only flip ONLINE → OFFLINE; never clobber BUSY or an explicit choice
+          const res = await prisma.rider.updateMany({
+            where: { userId, availability: 'ONLINE' },
             data: { availability: 'OFFLINE' },
-          })
-          .catch(() => {});
-      }
+          });
+          if (res.count) {
+            io.to('room:admins').emit('admin:rider_availability', {
+              riderId: userId, availability: 'OFFLINE', timestamp: new Date(),
+            });
+          }
+        } catch { /* ignore */ }
+      }, OFFLINE_GRACE_MS));
     });
   });
 
