@@ -174,7 +174,7 @@ export async function getRiderActiveJobs(userId: string) {
     prisma.order.findMany({
       where: {
         riderId: rider.id,
-        orderStatus: { in: ['RIDER_ASSIGNED', 'PICKED_UP'] },
+        orderStatus: { in: ['RIDER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT'] },
       },
       include: {
         customer: { select: { name: true, phone: true } },
