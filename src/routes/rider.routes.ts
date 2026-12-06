@@ -2,9 +2,11 @@ import { Router } from 'express';
 import * as RiderController from '../controllers/rider.controller';
 import { authenticate, authorize } from '../middleware/auth.middleware';
 import { registerRiderHistoryRoutes } from '../services/rider.service';
+import { registerRiderLeaderboardRoutes } from '../services/rider-leaderboard.service';
 
 const riderRouter = Router();
 registerRiderHistoryRoutes(riderRouter);
+registerRiderLeaderboardRoutes(riderRouter);
 // Admin only
 riderRouter.get('/available', authenticate, authorize('ADMIN', 'RIDER'), RiderController.getAvailableRiders);
 riderRouter.get('/:id', authenticate, authorize('ADMIN', 'RIDER'), RiderController.getRiderById);
