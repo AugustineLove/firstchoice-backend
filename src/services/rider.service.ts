@@ -1,4 +1,8 @@
 import { prisma } from '../config/prisma';
+import { Router, Response } from 'express';
+import { authenticate, authorize } from '../middleware/auth.middleware';
+import { AuthRequest } from '../interface/auth-request.interface.ts';
+
 
 export async function registerRider(
   userId: string,
@@ -388,4 +392,338 @@ export async function getRiderJobsPaginated(riderId: string, filters: {
     jobs: merged.slice(start, start + limit),
     pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
   };
+}
+
+const DAY = 86_400_000;
+
+export type HistoryFilters = {
+  page?: string | number;
+  limit?: string | number;
+  kind?: 'order' | 'delivery' | 'all';
+  status?: 'finished' | 'completed' | 'cancelled' | 'active' | 'all';
+  payment?: string;
+  q?: string;
+  from?: string; // YYYY-MM-DD (inclusive)
+  to?: string;   // YYYY-MM-DD (inclusive)
+  sort?: 'newest' | 'oldest';
+};
+
+const ORDER_STATUS: Record<string, string[] | undefined> = {
+  finished: ['DELIVERED', 'CANCELLED'],
+  completed: ['DELIVERED'],
+  cancelled: ['CANCELLED'],
+  active: ['RIDER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'ARRIVED'],
+  all: undefined,
+};
+const DELIVERY_STATUS: Record<string, string[] | undefined> = {
+  finished: ['DELIVERED', 'CANCELLED'],
+  completed: ['DELIVERED'],
+  cancelled: ['CANCELLED'],
+  active: ['ACCEPTED', 'PICKED_UP', 'IN_TRANSIT'],
+  all: undefined,
+};
+
+// ─── helpers ────────────────────────────────────────────
+
+async function riderIdOf(userId: string) {
+  const r = await prisma.rider.findUnique({ where: { userId }, select: { id: true } });
+  if (!r) throw new Error('Rider profile not found');
+  return r.id;
+}
+
+const isDay = (s?: string) => !!s && /^\d{4}-\d{2}-\d{2}$/.test(s);
+
+// Ghana is GMT+0, so UTC day boundaries == local day boundaries.
+function parseRange(from?: string, to?: string) {
+  const f = isDay(from) ? new Date(`${from}T00:00:00.000Z`) : null;
+  const t = isDay(to) ? new Date(`${to}T23:59:59.999Z`) : null;
+  if (f && t && t < f) throw new Error('"to" cannot be before "from"');
+  return { from: f, to: t };
+}
+const dateWhere = (r: { from: Date | null; to: Date | null }) =>
+  r.from || r.to
+    ? { updatedAt: { ...(r.from && { gte: r.from }), ...(r.to && { lte: r.to }) } }
+    : {};
+
+function buildWheres(riderId: string, f: HistoryFilters) {
+  const status = f.status && f.status in ORDER_STATUS ? f.status : 'finished';
+  const range = parseRange(f.from, f.to);
+  const q = f.q?.trim();
+  const ci = q ? { contains: q, mode: 'insensitive' as const } : null;
+  const payment = f.payment === 'CASH' || f.payment === 'MOMO' ? { paymentMethod: f.payment } : {};
+
+  const os = ORDER_STATUS[status];
+  const ds = DELIVERY_STATUS[status];
+
+  const order: any = {
+    riderId, ...dateWhere(range), ...payment,
+    ...(os && { orderStatus: { in: os } }),
+    ...(ci && {
+      OR: [
+        { id: ci }, { deliveryAddress: ci }, { vendorAddress: ci }, { recipientName: ci }, { notes: ci },
+        { customer: { name: ci } }, { customer: { phone: ci } }, { vendor: { businessName: ci } },
+      ],
+    }),
+  };
+  const delivery: any = {
+    assignedRiderId: riderId, ...dateWhere(range), ...payment,
+    ...(ds && { status: { in: ds } }),
+    ...(ci && {
+      OR: [
+        { id: ci }, { pickupAddress: ci }, { destinationAddress: ci }, { itemDescription: ci }, { recipientName: ci },
+        { customer: { name: ci } }, { customer: { phone: ci } },
+      ],
+    }),
+  };
+  return { order, delivery, range };
+}
+
+const orderInclude = {
+  customer: { select: { name: true, phone: true } },
+  vendor: { select: { businessName: true, address: true } },
+};
+const deliveryInclude = { customer: { select: { name: true, phone: true } } };
+
+// Flat shapes — keys match what the web/app normalizers already read.
+const shapeOrder = (o: any) => ({
+  kind: 'order' as const, id: o.id, orderStatus: o.orderStatus,
+  deliveryFee: o.deliveryFee ?? 0, totalAmount: o.totalAmount ?? 0, subtotal: o.subtotal ?? 0,
+  paymentMethod: o.paymentMethod, createdAt: o.createdAt, finishedAt: o.updatedAt,
+  customerName: o.customer?.name ?? null, customerPhone: o.customer?.phone ?? null,
+  recipientName: o.recipientName ?? null, recipientPhone: o.recipientPhone ?? null,
+  vendorName: o.vendor?.businessName ?? null, vendorAddress: o.vendor?.address || o.vendorAddress || null,
+  deliveryAddress: o.deliveryAddress, orderNote: o.notes ?? null,
+  pickupLatitude: o.pickupLatitude, pickupLongitude: o.pickupLongitude,
+  deliveryLatitude: o.deliveryLatitude, deliveryLongitude: o.deliveryLongitude,
+});
+const shapeDelivery = (d: any) => ({
+  kind: 'delivery' as const, id: d.id, status: d.status, type: d.type,
+  estimatedFee: d.estimatedFee ?? 0, itemsEstimatedTotal: d.itemsEstimatedTotal ?? 0,
+  paymentMethod: d.paymentMethod, createdAt: d.createdAt, finishedAt: d.updatedAt,
+  customerName: d.customer?.name ?? null, customerPhone: d.customer?.phone ?? null,
+  recipientName: d.recipientName ?? null, recipientPhone: d.recipientPhone ?? null,
+  pickupAddress: d.pickupAddress, destinationAddress: d.destinationAddress, itemDescription: d.itemDescription,
+  pickupLatitude: d.pickupLatitude, pickupLongitude: d.pickupLongitude,
+  destinationLatitude: d.destinationLatitude, destinationLongitude: d.destinationLongitude,
+  errandItems: d.errandItems ?? [],
+});
+
+// Top-`take` from each table, merged + re-sorted → exact merged pagination.
+async function fetchMerged(riderId: string, f: HistoryFilters, take: number) {
+  const { order, delivery } = buildWheres(riderId, f);
+  const dir = f.sort === 'oldest' ? 'asc' : 'desc';
+  const [orders, deliveries] = await Promise.all([
+    f.kind === 'delivery' ? ([] as any[]) : prisma.order.findMany({ where: order, include: orderInclude, orderBy: { updatedAt: dir }, take }),
+    f.kind === 'order' ? ([] as any[]) : prisma.deliveryRequest.findMany({ where: delivery, include: deliveryInclude, orderBy: { updatedAt: dir }, take }),
+  ]);
+  const sign = dir === 'asc' ? 1 : -1;
+  return [...orders.map(shapeOrder), ...deliveries.map(shapeDelivery)].sort(
+    (a, b) => sign * (new Date(a.finishedAt).getTime() - new Date(b.finishedAt).getTime()),
+  );
+}
+
+// ─── paginated list ─────────────────────────────────────
+
+export async function listHistory(userId: string, f: HistoryFilters) {
+  const riderId = await riderIdOf(userId);
+  const page = Math.max(1, parseInt(String(f.page), 10) || 1);
+  const limit = Math.min(50, Math.max(5, parseInt(String(f.limit), 10) || 20));
+  const skip = (page - 1) * limit;
+  const { order, delivery } = buildWheres(riderId, f);
+
+  const [merged, oCount, dCount, oAgg, dAgg] = await Promise.all([
+    fetchMerged(riderId, f, skip + limit),
+    f.kind === 'delivery' ? 0 : prisma.order.count({ where: order }),
+    f.kind === 'order' ? 0 : prisma.deliveryRequest.count({ where: delivery }),
+    f.kind === 'delivery' ? null : prisma.order.aggregate({
+      where: { AND: [order, { orderStatus: 'DELIVERED' }] }, _sum: { deliveryFee: true }, _count: { id: true },
+    }),
+    f.kind === 'order' ? null : prisma.deliveryRequest.aggregate({
+      where: { AND: [delivery, { status: 'DELIVERED' }] }, _sum: { estimatedFee: true }, _count: { id: true },
+    }),
+  ]);
+
+  const total = oCount + dCount;
+  return {
+    items: merged.slice(skip, skip + limit),
+    pagination: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)), hasMore: skip + limit < total },
+    // totals for the *filtered* set, not just this page
+    totals: {
+      count: total,
+      delivered: (oAgg?._count.id ?? 0) + (dAgg?._count.id ?? 0),
+      earnings: (oAgg?._sum.deliveryFee ?? 0) + (dAgg?._sum.estimatedFee ?? 0),
+    },
+  };
+}
+
+// ─── summary / analytics ────────────────────────────────
+
+const sum = (xs: number[]) => xs.reduce((s, n) => s + n, 0);
+const dayKey = (d: Date) => d.toISOString().slice(0, 10);
+const monthKey = (d: Date) => d.toISOString().slice(0, 7);
+
+export async function historySummary(userId: string, f: { from?: string; to?: string }) {
+  const riderId = await riderIdOf(userId);
+  const range = parseRange(f.from, f.to);
+  const dw = dateWhere(range);
+
+  const [orders, deliveries] = await Promise.all([
+    prisma.order.findMany({
+      where: { riderId, ...dw },
+      select: { orderStatus: true, deliveryFee: true, paymentMethod: true, updatedAt: true },
+    }),
+    prisma.deliveryRequest.findMany({
+      where: { assignedRiderId: riderId, ...dw },
+      select: { status: true, estimatedFee: true, paymentMethod: true, type: true, updatedAt: true },
+    }),
+  ]);
+
+  type Row = { kind: 'order' | 'delivery' | 'errand'; status: string; fee: number; pay: string; at: Date };
+  const rows: Row[] = [
+    ...orders.map((o): Row => ({ kind: 'order', status: o.orderStatus as string, fee: o.deliveryFee ?? 0, pay: o.paymentMethod as string, at: o.updatedAt })),
+    ...deliveries.map((d): Row => ({ kind: d.type === 'ERRAND' ? 'errand' : 'delivery', status: d.status as string, fee: d.estimatedFee ?? 0, pay: d.paymentMethod as string, at: d.updatedAt })),
+  ];
+
+  const done = rows.filter((r) => r.status === 'DELIVERED');
+  const cancelled = rows.filter((r) => r.status === 'CANCELLED').length;
+  const active = rows.filter((r) => !['DELIVERED', 'CANCELLED', 'PENDING'].includes(r.status)).length;
+  const earnings = sum(done.map((r) => r.fee));
+  const finished = done.length + cancelled;
+
+  const byKind = (['order', 'delivery', 'errand'] as const).map((k) => {
+    const x = done.filter((r) => r.kind === k);
+    return { kind: k, jobs: x.length, earnings: sum(x.map((r) => r.fee)) };
+  });
+
+  const payment = {
+    cash: done.filter((r) => r.pay === 'CASH').length,
+    momo: done.filter((r) => r.pay !== 'CASH').length,
+  };
+
+  const hours = Array(24).fill(0) as number[];
+  const weekdays = Array(7).fill(0) as number[];
+  const perDay: Record<string, { earnings: number; jobs: number }> = {};
+  for (const r of done) {
+    hours[r.at.getUTCHours()]++;
+    weekdays[r.at.getUTCDay()]++;
+    const k = dayKey(r.at);
+    (perDay[k] ??= { earnings: 0, jobs: 0 });
+    perDay[k].earnings += r.fee; perDay[k].jobs++;
+  }
+  const best = Object.entries(perDay).sort((a, b) => b[1].earnings - a[1].earnings)[0];
+
+  // ── trend: daily up to 45 days, otherwise monthly ──
+  const now = new Date();
+  const end = range.to ?? now;
+  const earliest = done.length ? new Date(Math.min(...done.map((r) => r.at.getTime()))) : end;
+  const start = range.from ?? earliest;
+  const spanDays = Math.max(1, Math.ceil((end.getTime() - start.getTime()) / DAY));
+  const granularity: 'day' | 'month' = spanDays <= 45 ? 'day' : 'month';
+
+  const pts = new Map<string, { key: string; earnings: number; jobs: number }>();
+  if (granularity === 'day') {
+    for (let t = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()); t <= end.getTime(); t += DAY) {
+      const k = dayKey(new Date(t)); pts.set(k, { key: k, earnings: 0, jobs: 0 });
+    }
+  } else {
+    let cur = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
+    for (let i = 0; cur <= end && i < 120; i++) {
+      const k = monthKey(cur); pts.set(k, { key: k, earnings: 0, jobs: 0 });
+      cur = new Date(Date.UTC(cur.getUTCFullYear(), cur.getUTCMonth() + 1, 1));
+    }
+  }
+  for (const r of done) {
+    const p = pts.get(granularity === 'day' ? dayKey(r.at) : monthKey(r.at));
+    if (p) { p.earnings += r.fee; p.jobs++; }
+  }
+
+  // ── previous period of equal length (only when both ends are set) ──
+  let previous: { earnings: number; delivered: number } | null = null;
+  if (range.from && range.to) {
+    const span = range.to.getTime() - range.from.getTime() + 1;
+    const pw = { updatedAt: { gte: new Date(range.from.getTime() - span), lte: new Date(range.from.getTime() - 1) } };
+    const [po, pd] = await Promise.all([
+      prisma.order.aggregate({ where: { riderId, orderStatus: 'DELIVERED', ...pw }, _sum: { deliveryFee: true }, _count: { id: true } }),
+      prisma.deliveryRequest.aggregate({ where: { assignedRiderId: riderId, status: 'DELIVERED', ...pw }, _sum: { estimatedFee: true }, _count: { id: true } }),
+    ]);
+    previous = {
+      earnings: (po._sum.deliveryFee ?? 0) + (pd._sum.estimatedFee ?? 0),
+      delivered: po._count.id + pd._count.id,
+    };
+  }
+
+  // Jobs I gave away via hand-over (safe if the JobHandoff migration isn't applied yet)
+  const handedOver: number =
+    (await (prisma as any).jobHandoff?.count({
+      where: {
+        fromRiderId: riderId, status: 'ACCEPTED',
+        ...((range.from || range.to) && { resolvedAt: { ...(range.from && { gte: range.from }), ...(range.to && { lte: range.to }) } }),
+      },
+    }).catch(() => 0)) ?? 0;
+
+  return {
+    range: { from: range.from, to: range.to },
+    totals: {
+      earnings, delivered: done.length, cancelled, active, handedOver,
+      completionRate: finished ? Math.round((done.length / finished) * 1000) / 10 : 0,
+      avgPerJob: done.length ? Math.round((earnings / done.length) * 100) / 100 : 0,
+    },
+    previous,
+    byKind,
+    payment,
+    peaks: { hours, weekdays },
+    bestDay: best ? { date: best[0], ...best[1] } : null,
+    trend: { granularity, points: [...pts.values()] },
+  };
+}
+
+// ─── CSV export (for cash reconciliation / records) ─────
+
+export async function exportHistoryCsv(userId: string, f: HistoryFilters) {
+  const riderId = await riderIdOf(userId);
+  const rows = (await fetchMerged(riderId, f, 5000)) as any[];
+  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const head = ['Date', 'Time', 'Type', 'ID', 'Status', 'Customer', 'Phone', 'From', 'To', 'Payment', 'Fee (GHS)', 'Earned (GHS)'];
+
+  const lines = rows.map((r) => {
+    const isOrder = r.kind === 'order';
+    const status = isOrder ? r.orderStatus : r.status;
+    const fee = isOrder ? r.deliveryFee : r.estimatedFee;
+    const at = new Date(r.finishedAt);
+    return [
+      at.toISOString().slice(0, 10), at.toISOString().slice(11, 16),
+      isOrder ? 'Marketplace order' : r.type === 'ERRAND' ? 'Errand' : 'Delivery',
+      String(r.id).slice(-8).toUpperCase(), status, r.customerName, r.customerPhone,
+      isOrder ? r.vendorAddress : r.pickupAddress, isOrder ? r.deliveryAddress : r.destinationAddress,
+      r.paymentMethod, Number(fee || 0).toFixed(2), status === 'DELIVERED' ? Number(fee || 0).toFixed(2) : '0.00',
+    ].map(esc).join(',');
+  });
+  return '\uFEFF' + [head.join(','), ...lines].join('\n'); // BOM so Excel reads UTF-8
+}
+
+// ─── routes ─────────────────────────────────────────────
+
+const wrap = (fn: (req: AuthRequest, res: Response) => Promise<unknown>) =>
+  async (req: AuthRequest, res: Response) => {
+    try { await fn(req, res); }
+    catch (e: any) { res.status(400).json({ success: false, message: e.message || 'Something went wrong' }); }
+  };
+
+export function registerRiderHistoryRoutes(router: Router) {
+  const guard = [authenticate, authorize('RIDER')] as const;
+
+  router.get('/me/history', ...guard, wrap(async (req, res) => {
+    res.json({ success: true, data: await listHistory(req.user!.id, req.query as any) });
+  }));
+
+  router.get('/me/history/summary', ...guard, wrap(async (req, res) => {
+    res.json({ success: true, data: await historySummary(req.user!.id, req.query as any) });
+  }));
+
+  router.get('/me/history/export', ...guard, wrap(async (req, res) => {
+    const csv = await exportHistoryCsv(req.user!.id, req.query as any);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="rider-history-${new Date().toISOString().slice(0, 10)}.csv"`);
+    res.send(csv);
+  }));
 }
