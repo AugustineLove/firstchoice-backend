@@ -109,15 +109,15 @@ export function initSocket(httpServer: HttpServer): SocketServer {
           if (alive.length > 0) return;
 
           // only flip ONLINE → OFFLINE; never clobber BUSY or an explicit choice
-          const res = await prisma.rider.updateMany({
-            where: { userId, availability: 'ONLINE' },
-            data: { availability: 'OFFLINE' },
-          });
-          if (res.count) {
-            io.to('room:admins').emit('admin:rider_availability', {
-              riderId: userId, availability: 'OFFLINE', timestamp: new Date(),
-            });
-          }
+          // const res = await prisma.rider.updateMany({
+          //   where: { userId, availability: 'ONLINE' },
+          //   data: { availability: 'OFFLINE' },
+          // });
+          // if (res.count) {
+          //   io.to('room:admins').emit('admin:rider_availability', {
+          //     riderId: userId, availability: 'OFFLINE', timestamp: new Date(),
+          //   });
+          // }
         } catch { /* ignore */ }
       }, OFFLINE_GRACE_MS));
     });
