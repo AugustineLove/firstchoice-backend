@@ -206,6 +206,7 @@ model Product {
   stock       Int      @default(0)
   images      String[]
   category    String
+  subCategory String?
   available   Boolean  @default(true)
 
   // Rich fields
@@ -233,6 +234,8 @@ model Product {
   reviews       ProductReview[]
 
   announcements Announcement[]
+
+  @@index([subCategory])
 }
 
 model ProductVariantGroup {

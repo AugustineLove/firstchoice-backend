@@ -24,6 +24,9 @@ function distanceKm(lat1: number, lng1: number, lat2: number, lng2: number) {
 const titleCase = (s: string) =>
   s.trim().toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
 
+const railTitle = (key: string) =>
+  titleCase(key.replace(/-/g, ' ')).replace(/\bAnd\b/g, '&');
+
 export async function getHomeFeed(opts: { lat?: number; lng?: number }) {
   const [vendors, vendorCategories] = await Promise.all([
     prisma.vendor.findMany({
@@ -34,9 +37,9 @@ export async function getHomeFeed(opts: { lat?: number; lng?: number }) {
         latitude: true, longitude: true,
       },
     }),
-    // one row per (vendor, category) pair, so a vendor selling rice AND drinks appears twice
+
     prisma.product.groupBy({
-      by: ['vendorId', 'category'],
+      by: ['vendorId', 'category', 'subCategory'],
       where: { available: true, vendor: { status: 'ACTIVE' } },
     }),
   ]);
@@ -78,14 +81,13 @@ export async function getHomeFeed(opts: { lat?: number; lng?: number }) {
     rails.push({ key: 'popular', title: 'Popular', total: popular.length, vendors: popular.slice(0, RAIL_SIZE) });
   }
 
-  // Per product category (normalised so "Rice", "rice " and "RICE" merge)
   const groups = new Map<string, { title: string; vendorIds: Set<string> }>();
   for (const row of vendorCategories) {
-    const key = row.category.trim().toLowerCase();
-    if (!key) continue;
-    if (!groups.has(key)) groups.set(key, { title: titleCase(row.category), vendorIds: new Set() });
-    groups.get(key)!.vendorIds.add(row.vendorId);
-  }
+  const key = (row.subCategory ?? row.category).trim().toLowerCase();
+  if (!key || key === 'other') continue;
+  if (!groups.has(key)) groups.set(key, { title: railTitle(key), vendorIds: new Set() });
+  groups.get(key)!.vendorIds.add(row.vendorId);
+}
 
   const categoryRails = [...groups.entries()]
     .sort((a, b) => b[1].vendorIds.size - a[1].vendorIds.size) // biggest categories first
@@ -119,7 +121,15 @@ export async function getAllVendors(filters: {
       ],
     }),
     ...(filters.category && {
-      products: { some: { available: true, category: { equals: filters.category.trim(), mode: 'insensitive' as const } } },
+      products: {
+        some: {
+          available: true,
+          OR: [
+            { subCategory: { equals: filters.category.trim(), mode: 'insensitive' as const } },
+            { category: { equals: filters.category.trim(), mode: 'insensitive' as const } },
+          ],
+        },
+      },
     }),
   };
 
