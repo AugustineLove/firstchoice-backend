@@ -1,7 +1,150 @@
 import { prisma } from '../config/prisma';
 import * as NotificationService from './notification.service';
 import { isWithinHours } from '../utils/hours.util';
-import { console } from 'inspector/promises';
+
+
+const RAIL_SIZE = 8;
+const MAX_CATEGORY_RAILS = 6;
+
+const toNum = (v?: string | null) => {
+  const n = Number(v);
+  return v != null && v !== '' && Number.isFinite(n) ? n : null;
+};
+
+function distanceKm(lat1: number, lng1: number, lat2: number, lng2: number) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+const titleCase = (s: string) =>
+  s.trim().toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+
+export async function getHomeFeed(opts: { lat?: number; lng?: number }) {
+  const [vendors, vendorCategories] = await Promise.all([
+    prisma.vendor.findMany({
+      where: { status: 'ACTIVE' },
+      select: {
+        id: true, businessName: true, businessType: true, address: true,
+        logo: true, openingHours: true, rating: true, status: true,
+        latitude: true, longitude: true,
+      },
+    }),
+    // one row per (vendor, category) pair, so a vendor selling rice AND drinks appears twice
+    prisma.product.groupBy({
+      by: ['vendorId', 'category'],
+      where: { available: true, vendor: { status: 'ACTIVE' } },
+    }),
+  ]);
+
+  const hasUserPos = opts.lat != null && opts.lng != null;
+
+  const byId = new Map(
+    vendors.map((v) => {
+      const vLat = toNum(v.latitude);
+      const vLng = toNum(v.longitude);
+      const dist =
+        hasUserPos && vLat != null && vLng != null
+          ? distanceKm(opts.lat!, opts.lng!, vLat, vLng)
+          : null;
+      const { latitude, longitude, ...rest } = v;
+      return [
+        v.id,
+        { ...rest, isOpen: isWithinHours(v.openingHours as any), distanceKm: dist },
+      ];
+    })
+  );
+
+  const rails: { key: string; title: string; total: number; vendors: any[] }[] = [];
+  const byRating = (a: any, b: any) => b.rating - a.rating;
+
+  // Nearby
+  if (hasUserPos) {
+    const near = [...byId.values()]
+      .filter((v) => v.distanceKm != null)
+      .sort((a, b) => a.distanceKm! - b.distanceKm!);
+    if (near.length) {
+      rails.push({ key: 'nearby', title: 'Near you', total: near.length, vendors: near.slice(0, RAIL_SIZE) });
+    }
+  }
+
+  // Popular
+  const popular = [...byId.values()].sort(byRating);
+  if (popular.length) {
+    rails.push({ key: 'popular', title: 'Popular', total: popular.length, vendors: popular.slice(0, RAIL_SIZE) });
+  }
+
+  // Per product category (normalised so "Rice", "rice " and "RICE" merge)
+  const groups = new Map<string, { title: string; vendorIds: Set<string> }>();
+  for (const row of vendorCategories) {
+    const key = row.category.trim().toLowerCase();
+    if (!key) continue;
+    if (!groups.has(key)) groups.set(key, { title: titleCase(row.category), vendorIds: new Set() });
+    groups.get(key)!.vendorIds.add(row.vendorId);
+  }
+
+  const categoryRails = [...groups.entries()]
+    .sort((a, b) => b[1].vendorIds.size - a[1].vendorIds.size) // biggest categories first
+    .slice(0, MAX_CATEGORY_RAILS)
+    .map(([key, g]) => {
+      const list = [...g.vendorIds]
+        .map((id) => byId.get(id))
+        .filter(Boolean)
+        .sort(hasUserPos ? (a: any, b: any) => (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9) : byRating);
+      return { key, title: g.title, total: list.length, vendors: list.slice(0, RAIL_SIZE) };
+    });
+
+  return [...rails, ...categoryRails];
+}
+
+export async function getAllVendors(filters: {
+  businessType?: string;
+  category?: string;
+  search?: string;
+  page?: number;
+  limit?: number;
+}) {
+  const where = {
+    status: 'ACTIVE' as const,
+    ...(filters.businessType && { businessType: filters.businessType }),
+    ...(filters.search && {
+      OR: [
+        { businessName: { contains: filters.search, mode: 'insensitive' as const } },
+        // typing "jollof" also finds vendors that sell it
+        { products: { some: { available: true, name: { contains: filters.search, mode: 'insensitive' as const } } } },
+      ],
+    }),
+    ...(filters.category && {
+      products: { some: { available: true, category: { equals: filters.category.trim(), mode: 'insensitive' as const } } },
+    }),
+  };
+
+  const paginated = filters.page != null;
+  const limit = Math.min(filters.limit ?? 20, 50);
+  const page = Math.max(filters.page ?? 1, 1);
+
+  const [vendors, total] = await Promise.all([
+    prisma.vendor.findMany({
+      where,
+      select: {
+        id: true, businessName: true, businessType: true, address: true,
+        logo: true, openingHours: true, rating: true, status: true,
+      },
+      orderBy: [{ rating: 'desc' }, { id: 'asc' }], // id tiebreaker keeps pages stable
+      ...(paginated && { skip: (page - 1) * limit, take: limit }),
+    }),
+    paginated ? prisma.vendor.count({ where }) : Promise.resolve(0),
+  ]);
+
+  return {
+    vendors: vendors.map((v) => ({ ...v, isOpen: isWithinHours(v.openingHours as any) })),
+    meta: paginated ? { page, limit, total, hasMore: page * limit < total } : undefined,
+  };
+}
 
 export async function registerVendor(
   userId: string,
@@ -113,23 +256,6 @@ export async function updateVendorProfile(
   }
     console.log('Updating vendor profile with payload:', payload);
   return prisma.vendor.update({ where: { userId }, data: payload });
-}
-
-export async function getAllVendors(filters: { businessType?: string; search?: string }) {
-  const vendors = await prisma.vendor.findMany({
-    where: {
-      status: 'ACTIVE',
-      ...(filters.businessType && { businessType: filters.businessType }),
-      ...(filters.search && { businessName: { contains: filters.search, mode: 'insensitive' } }),
-    },
-    select: {
-      id: true, businessName: true, businessType: true, address: true,
-      logo: true, openingHours: true, rating: true, status: true,
-    },
-    orderBy: { rating: 'desc' },
-  });
-
-  return vendors.map((v) => ({ ...v, isOpen: isWithinHours(v.openingHours as any) }));
 }
 
 export async function getVendorOrders(userId: string) {

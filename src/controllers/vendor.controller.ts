@@ -45,19 +45,6 @@ export async function updateVendorProfile(req: AuthRequest, res: Response) {
   }
 }
 
-export async function getAllVendors(req: Request, res: Response) {
-  try {
-    const { businessType, search } = req.query;
-    const vendors = await VendorService.getAllVendors({
-      businessType: businessType as string,
-      search: search as string,
-    });
-    res.status(200).json({ success: true, data: vendors });
-  } catch (err: any) {
-    res.status(400).json({ success: false, message: err.message });
-  }
-}
-
 export async function getVendorById(req: Request, res: Response) {
   try {
     const vendor = await VendorService.getVendorProfile(req.params.id as string);
@@ -81,6 +68,36 @@ export async function getVendorStats(req: AuthRequest, res: Response) {
   try {
     const stats = await VendorService.getVendorStats(req.user!.id);
     res.status(200).json({ success: true, data: stats });
+  } catch (err: any) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+}
+
+export async function getHomeFeed(req: Request, res: Response) {
+  try {
+    const lat = req.query.lat != null ? Number(req.query.lat) : undefined;
+    const lng = req.query.lng != null ? Number(req.query.lng) : undefined;
+    const rails = await VendorService.getHomeFeed({
+      lat: Number.isFinite(lat) ? lat : undefined,
+      lng: Number.isFinite(lng) ? lng : undefined,
+    });
+    res.status(200).json({ success: true, data: rails });
+  } catch (err: any) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+}
+
+export async function getAllVendors(req: Request, res: Response) {
+  try {
+    const { businessType, category, search, page, limit } = req.query;
+    const { vendors, meta } = await VendorService.getAllVendors({
+      businessType: businessType as string,
+      category: category as string,
+      search: search as string,
+      page: page ? Number(page) : undefined,
+      limit: limit ? Number(limit) : undefined,
+    });
+    res.status(200).json({ success: true, data: vendors, meta });
   } catch (err: any) {
     res.status(400).json({ success: false, message: err.message });
   }
