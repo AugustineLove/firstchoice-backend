@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import * as ProductService from '../services/product.service';
 import { AuthRequest } from '../interface/auth-request.interface.ts';
+import { categoriesPayload } from '../config/product-categories';
 
 export async function createProduct(req: AuthRequest, res: Response) {
   try {
@@ -14,6 +15,10 @@ export async function createProduct(req: AuthRequest, res: Response) {
   } catch (err: any) {
     res.status(400).json({ success: false, message: err.message });
   }
+}
+
+export async function getProductCategories(_req: Request, res: Response) {
+  res.status(200).json({ success: true, data: categoriesPayload() });
 }
 
 export async function updateProductAdmin(req: AuthRequest, res: Response) {

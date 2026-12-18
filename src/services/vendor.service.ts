@@ -232,6 +232,7 @@ export async function getMyVendorProfile(userId: string) {
 export async function updateVendorProfile(
   userId: string,
   data: {
+    id?: string;
     businessName?: string;
     businessType?: string;
     address?: string;
